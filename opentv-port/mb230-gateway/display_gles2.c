@@ -17,17 +17,24 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <EGL/egl.h>
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
+#include <GLES3/gl3.h>
 #ifndef GL_BGRA_EXT
 #define GL_BGRA_EXT 0x80E1
 #endif
-#include "gateway/gateway.h"
-#include "gateway/device.h"
 
 #define OTV_W 1920
 #define OTV_H 1080
+
+static long now_ms_local(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+#include "gateway/gateway.h"
+#include "gateway/device.h"
 
 /* Mali DDK fbdev native window */
 typedef struct fbdev_window {
@@ -43,6 +50,88 @@ static GLuint g_prog, g_vbo, g_tex;
 static gw_surface screen;
 static uint32_t *back_pix;
 static int ok;
+/* double-buffered PBOs: the CPU writes the next frame into one while the GPU
+ * still reads the previous one — the 8 MB upload no longer stalls the pipe */
+#define NPBO 2
+static GLuint g_pbo[NPBO];
+static int g_pbo_idx;
+
+/* ── dev overlay (top-right): FPS + frame/upload/swap timings ───────────── */
+static int g_dev = -1;              /* resolved from OTV_DEV on first present */
+static long g_last_present_ms;
+static long g_last_log_ms;
+static float g_fps;
+static float g_frame_ms, g_upload_ms, g_swap_ms;
+
+/* 5x7 glyphs for the overlay (subset) */
+typedef struct { char c; uint8_t row[7]; } Glyph;
+static const Glyph devfont[] = {
+	{' ',{0,0,0,0,0,0,0}}, {'F',{0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
+	{'P',{0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}}, {'S',{0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
+	{'R',{0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}}, {'M',{0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
+	{'U',{0x11,0x11,0x11,0x11,0x11,0x11,0x0E}}, {'L',{0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+	{'W',{0x11,0x11,0x11,0x15,0x15,0x15,0x0A}}, {'G',{0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}},
+	{'a',{0x00,0x00,0x0E,0x01,0x0F,0x11,0x0F}}, {'i',{0x04,0x00,0x0C,0x04,0x04,0x04,0x0E}},
+	{'m',{0x00,0x00,0x15,0x1B,0x11,0x11,0x11}}, {'s',{0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E}},
+	{'-',{0,0,0,0x1F,0,0,0}}, {'.',{0,0,0,0,0,0,0x04}},
+	{'0',{0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}}, {'1',{0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
+	{'2',{0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}}, {'3',{0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E}},
+	{'4',{0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}}, {'5',{0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
+	{'6',{0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}}, {'7',{0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
+	{'8',{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}}, {'9',{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}},
+	{'/',{0x01,0x01,0x02,0x04,0x08,0x10,0x10}}, {0,{0}}
+};
+static const uint8_t *dev_glyph(char c)
+{
+	for (int i = 0; devfont[i].c; i++)
+		if (devfont[i].c == c)
+			return devfont[i].row;
+	return devfont[0].row;
+}
+
+static void dev_put_px(int x, int y, uint32_t v)
+{
+	if (x < 0 || y < 0 || x >= OTV_W || y >= OTV_H)
+		return;
+	screen.pix[(size_t)y * OTV_W + x] = v;
+}
+
+static void dev_text(int x, int y, int scale, const char *s, uint32_t col)
+{
+	for (; s && *s; s++) {
+		const uint8_t *g = dev_glyph(*s);
+		for (int ry = 0; ry < 7; ry++)
+			for (int rx = 0; rx < 5; rx++)
+				if (g[ry] & (1 << (4 - rx))) {
+					for (int sy = 0; sy < scale; sy++)
+						for (int sx = 0; sx < scale; sx++)
+							dev_put_px(x + rx * scale + sx,
+								   y + ry * scale + sy, col);
+				}
+		x += 6 * scale;
+	}
+}
+
+static void dev_overlay(void)
+{
+	if (!g_dev)
+		return;
+	char line[48];
+	int x = OTV_W - 430, y = 18;
+	/* panel */
+	for (int yy = 0; yy < 96; yy++)
+		for (int xx = 0; xx < 412; xx++)
+			dev_put_px(x + xx, y + yy, 0xD0000000 | 0x0E1630);
+	snprintf(line, sizeof line, "FPS %.1f", g_fps);
+	dev_text(x + 14, y + 10, 2, line, 0xFFB4FF8C);
+	snprintf(line, sizeof line, "FRM %.0f ms", g_frame_ms);
+	dev_text(x + 14, y + 32, 2, line, 0xFFE6E696);
+	snprintf(line, sizeof line, "UPL %.1f ms", g_upload_ms);
+	dev_text(x + 14, y + 54, 2, line, 0xFFB4E6E6);
+	snprintf(line, sizeof line, "SWP %.1f ms", g_swap_ms);
+	dev_text(x + 14, y + 76, 2, line, 0xFFE6B4E6);
+	dev_text(x + 230, y + 10, 2, "Mali-G51", 0xFFFFFFFF);
+}
 
 static const char *shader_vs =
 	"attribute vec2 a_pos;\n"
@@ -150,9 +239,17 @@ int gw_display_open(void)
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-	/* BGRA upload matches the UI's XRGB8888 byte layout (R/B not swapped) */
+	/* BGRA rejected by this driver: upload as RGBA, swizzle in the shader */
 	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, OTV_W, OTV_H, 0,
 		     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	glGenBuffers(NPBO, g_pbo);
+	for (int i = 0; i < NPBO; i++) {
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[i]);
+		glBufferData(GL_PIXEL_UNPACK_BUFFER, (size_t)OTV_W * OTV_H * 4,
+			     NULL, GL_STREAM_DRAW);
+	}
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+	g_pbo_idx = 0;
 
 	const float quad[] = {
 		-1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f,
@@ -195,18 +292,63 @@ void gw_display_present(void)
 {
 	if (!ok)
 		return;
-	static int n = 0;
-	glBindTexture(GL_TEXTURE_2D, g_tex);
-	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
-			GL_RGBA, GL_UNSIGNED_BYTE, screen.pix);
-	GLenum glerr = glGetError();
+	static long t0 = 0;
+	long t_start = now_ms_local();
+	if (!t0)
+		t0 = t_start;
+	if (g_dev < 0) {
+		const char *dv = getenv("OTV_DEV");
+		g_dev = dv && atoi(dv) == 0 ? 0 : 1;
+	}
+
+	dev_overlay();
+
+	/* map the next PBO (UNSYNCHRONIZED: never wait for the GPU's read of
+	 * the previous frame), copy the CPU frame in, and upload from it */
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[g_pbo_idx]);
+	GLvoid *m = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
+				     (size_t)OTV_W * OTV_H * 4,
+				     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
+				     GL_MAP_UNSYNCHRONIZED_BIT);
+	if (m) {
+		memcpy(m, screen.pix, (size_t)OTV_W * OTV_H * 4);
+		glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+		glBindTexture(GL_TEXTURE_2D, g_tex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+				GL_RGBA, GL_UNSIGNED_BYTE, 0);
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+	} else {
+		/* PBO map failed: fall back to a direct upload */
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		glBindTexture(GL_TEXTURE_2D, g_tex);
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+				GL_RGBA, GL_UNSIGNED_BYTE, screen.pix);
+	}
+	g_pbo_idx = (g_pbo_idx + 1) % NPBO;
+	long t_upload = now_ms_local();
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-	glerr = glGetError();
-	EGLBoolean sw = eglSwapBuffers(g_dpy, g_surf);
-	if (n < 6) {
-		fprintf(stderr, "otv: present#%d glerr=0x%x swap=%d egl=0x%x\n",
-			n, glerr, sw, eglGetError());
-		n++;
+	eglSwapBuffers(g_dpy, g_surf);
+	long t_swap = now_ms_local();
+
+	/* rolling stats */
+	if (g_last_present_ms) {
+		float fr = (float)(t_start - g_last_present_ms);
+		g_fps = 1000.f / fr;
+		g_frame_ms = fr;
+	}
+	g_last_present_ms = t_start;
+	g_upload_ms = (float)(t_upload - t_start);
+	g_swap_ms = (float)(t_swap - t_upload);
+
+	/* remote-visible stats: every ~2 s, mirror the on-screen overlay to
+	 * stderr so a telnet session can read launcher.log for the numbers */
+	if (!g_last_log_ms)
+		g_last_log_ms = t_start;
+	if (t_start - g_last_log_ms >= 2000) {
+		fprintf(stderr,
+			"otv: fps=%.1f frame=%.0fms upload=%.1fms swap=%.1fms\n",
+			g_fps, g_frame_ms, g_upload_ms, g_swap_ms);
+		g_last_log_ms = t_start;
 	}
 }
 
