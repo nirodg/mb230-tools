@@ -31,8 +31,8 @@ CFLAGS := -std=c11 -O3 -marm -mfloat-abi=hard -mfpu=neon-vfpv4 \
 	  -I$(FFMPEG_INC)
 LDLIBS := -lm -ldl -lpthread \
 	  -L$(FFMPEG_LIB) -lavformat -lavcodec -lswscale -lavutil \
-	  -lssl -lcrypto -lswresample \
-	  -Wl,-rpath,/lib/opera
+	  -lssl -lcrypto -lswresample -lasound \
+	  -Wl,-rpath,/lib/opera:/lib/libs
 ifeq ($(DISPLAY),gles2)
 EGL_INC ?= /eglinc
 CFLAGS += -I$(EGL_INC)
@@ -42,7 +42,7 @@ endif
 UI_SRC := $(wildcard $(OTV)/ui/*.c)
 LAUNCHER_SRC := $(wildcard $(OTV)/launcher/*.c)
 GW_SRC := $(OTV)/gateway/time.c $(OTV)/gateway/device.c \
-	  display_$(DISPLAY).c input_uart.c
+	  display_$(DISPLAY).c input_uart.c audio_alsa.c
 
 all: otv-launcher
 
