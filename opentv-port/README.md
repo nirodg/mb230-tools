@@ -76,6 +76,17 @@ See **`docs/REBOOT_AND_LIVENESS.md`** for evidence-backed analysis. Summary:
 - **V0.1 mitigation attempts:** `--kick-wdt` pets `/dev/watchdog*` if available (best-effort; may not be the same WDT). NDAL STBC kick via `libNDAL_EX.so` requires valid context/init (unsafe uninitialized calls correlated with reboot). True bypass likely requires keeping aurora alive, or a context-correct WDT shim plus appmgr contract handling.
 - **Render-on-top / priority (proven, sidecar):** `otv_port --dfb` joins the running DirectFB 1.7 fusion+sawman session and draws to the primary display layer surface — **visible on screen alongside aurora** (no kill, no reboot). Raw fbdev (`/dev/fb0-4`) writes were not scanout-visible under compositor control. Next: refine overlay compositing/positioning/layers/input integration and integrate into a full OpenTV UI launcher while keeping liveness intact.
 
+## Known issues
+
+- **Live-TV picture stays black after the GLES2 launcher exits** (long-press
+  Exit / kill). Menu/OSD and sound keep working; only the bottom video layer
+  is lost. Channel change does NOT restore it (verified 2026-11-17); only a
+  reboot does. Cause: the Mali fbdev WSI leaves the display pipeline in a
+  state where the video layer is disabled/covered on teardown — aurora does
+  not re-init it because it never knew we took the GPU. *Deferred on purpose:*
+  the real fix belongs in the Phase-5 video-pipeline work, where OpenTV will
+  own the video layer itself (no aurora). Not worth deep-diving now.
+
 ## Build (reproduce binaries)
 
 ```sh
