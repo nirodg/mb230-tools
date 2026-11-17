@@ -30,6 +30,11 @@
 #define MEMPATCH "/conf/opentv-port/mempatch"
 #define EXIT_HOLD_MS 700   /* long-press Exit = quit the launcher to aurora */
 
+/* Hand-back marker: written on long-press Exit so the boot keeper knows the
+ * user returned to stock on purpose and should not restart the launcher. */
+#define HANDBACK_ENV "OTV_HANDBACK"
+#define HANDBACK_DEFAULT "/buffer/opentv-port/handback"
+
 static int sfd = -1;
 static long g_exit_press_ms = 0;   /* 528 press timestamp (hold detect) */
 
@@ -174,6 +179,16 @@ int gw_input_poll(gw_input_event *ev, int max, int timeout_ms)
 					   now_ms() - g_exit_press_ms >= EXIT_HOLD_MS) {
 					fprintf(stderr,
 						"otv: exit hold — restoring aurora input\n");
+					/* tell the boot keeper to stay out until the
+					 * next reboot (user wants stock aurora now) */
+					const char *hb = getenv(HANDBACK_ENV);
+					if (!hb || !*hb)
+						hb = HANDBACK_DEFAULT;
+					FILE *f = fopen(hb, "w");
+					if (f) {
+						fprintf(f, "1\n");
+						fclose(f);
+					}
 					cleanup_all();
 					exit(0);
 				}
