@@ -71,8 +71,13 @@ static int open_device(const char *dev, unsigned int rate, unsigned int chans)
 		snd_pcm_close(pcm);
 		return -1;
 	}
+	/* a generous buffer: the A7's UI thread stalls must not starve the
+	 * device (underruns = the "broken radio" symptom) */
+	snd_pcm_uframes_t bs = 8192;
+	snd_pcm_hw_params_set_buffer_size_near(pcm, hp, &bs);
 	snd_pcm_uframes_t ps = 0;
 	snd_pcm_hw_params_get_period_size(hp, &ps, NULL);
+	snd_pcm_hw_params_get_buffer_size(hp, &bs);
 	snd_pcm_sw_params_t *sp;
 	snd_pcm_sw_params_alloca(&sp);
 	snd_pcm_sw_params_current(pcm, sp);
@@ -81,8 +86,8 @@ static int open_device(const char *dev, unsigned int rate, unsigned int chans)
 	snd_pcm_prepare(pcm);
 	g_pcm = pcm;
 	g_chans = chans;
-	fprintf(stderr, "otv: audio open %s %uHz %uch period=%lu (libasound)\n",
-		dev, r, chans, (unsigned long)ps);
+	fprintf(stderr, "otv: audio open %s %uHz %uch period=%lu buffer=%lu (libasound)\n",
+		dev, r, chans, (unsigned long)ps, (unsigned long)bs);
 	return 0;
 }
 
