@@ -30,6 +30,7 @@ static snd_pcm_t *g_pcm;
 static snd_pcm_format_t g_fmt = SND_PCM_FORMAT_S16_LE;
 static unsigned int g_chans = 2;
 static int g_sw_gain = 100; /* software attenuation when no mixer knob */
+static char g_dev_name[48] = "default";
 
 static snd_pcm_format_t snd_fmt(const char *name)
 {
@@ -37,6 +38,9 @@ static snd_pcm_format_t snd_fmt(const char *name)
 		return SND_PCM_FORMAT_S32_LE;
 	return SND_PCM_FORMAT_S16_LE;
 }
+
+static int softvol_set(const char *name, int pct);
+static const char *softvol_name(void);
 
 static int open_device(const char *dev, unsigned int rate, unsigned int chans)
 {
@@ -86,6 +90,17 @@ static int open_device(const char *dev, unsigned int rate, unsigned int chans)
 	snd_pcm_prepare(pcm);
 	g_pcm = pcm;
 	g_chans = chans;
+	snprintf(g_dev_name, sizeof g_dev_name, "%s", dev);
+	/* a volume the UI set before this PCM existed: push it into the stock
+	 * softvol element now that opening the device created one */
+	if (g_sw_gain != 100) {
+		const char *svn = softvol_name();
+		if (svn && softvol_set(svn, g_sw_gain) == 0) {
+			fprintf(stderr, "otv: audio volume %s = %d%% (deferred)\n",
+				svn, g_sw_gain);
+			g_sw_gain = 100;
+		}
+	}
 	fprintf(stderr, "otv: audio open %s %uHz %uch period=%lu buffer=%lu (libasound)\n",
 		dev, r, chans, (unsigned long)ps, (unsigned long)bs);
 	return 0;
@@ -112,6 +127,8 @@ int gw_audio_open(int rate, int channels)
 	const char *primary = otv_device_str("audio", "device", "default");
 	static const char *ladder[] = {
 		NULL,
+		"default",
+		"channel0", "channel1", "channel2",
 		"hw:0,0", "hw:0,1", "hw:0,2", "hw:0,3",
 		"hw:3,0", "hw:3,1", "hw:3,2", "hw:3,3",
 	};
@@ -201,9 +218,96 @@ static int vol_name(const char *n)
 	return 0;
 }
 
-static snd_mixer_elem_t *mixer_elem(void)
+/* ── the stock volume knob: the softvol element ──────────────────────────
+ * /etc/asound.conf defines channel0/1/2 as `type softvol` with controls
+ * named "<pcm>_vol" on card 0 (asound.conf ships in the app partition; the
+ * stock player uses exactly these). softvol_load_control() adds the element
+ * to the CARD's control interface when the PCM is opened, which is why a
+ * plain `amixer -c 0` before opening the PCM showed nothing. Access it
+ * through snd_ctl directly: no plugin, no heuristic name matching.
+ */
+static const char *softvol_name(void)
 {
-	if (g_mx_tried)
+	static char buf[64];
+	if (!g_dev_name[0] || strchr(g_dev_name, ':') || strchr(g_dev_name, ','))
+		return NULL;   /* hw:x,y / default: not a softvol pcm */
+	snprintf(buf, sizeof buf, "%s_vol", g_dev_name);
+	return buf;
+}
+
+static int softvol_pct(const char *name, int *pct)
+{
+	const char *ctl = otv_device_str("audio", "control", "hw:0");
+	snd_ctl_t *c = NULL;
+	if (snd_ctl_open(&c, ctl, 0) < 0)
+		return -1;
+
+	snd_ctl_elem_info_t *inf = NULL;
+	snd_ctl_elem_value_t *val = NULL;
+	int rc = -1;
+	if (snd_ctl_elem_info_malloc(&inf) < 0 ||
+	    snd_ctl_elem_value_malloc(&val) < 0)
+		goto out;
+	snd_ctl_elem_info_set_interface(inf, SND_CTL_ELEM_IFACE_MIXER);
+	snd_ctl_elem_info_set_name(inf, name);
+	snd_ctl_elem_value_set_interface(val, SND_CTL_ELEM_IFACE_MIXER);
+	snd_ctl_elem_value_set_name(val, name);
+	if (snd_ctl_elem_info(c, inf) < 0 || snd_ctl_elem_read(c, val) < 0)
+		goto out;
+	long min = snd_ctl_elem_info_get_min(inf);
+	long max = snd_ctl_elem_info_get_max(inf);
+	long v = snd_ctl_elem_value_get_integer(val, 0);
+	if (max > min)
+		*pct = (int)((v - min) * 100 / (max - min));
+	rc = 0;
+out:
+	if (inf)
+		snd_ctl_elem_info_free(inf);
+	if (val)
+		snd_ctl_elem_value_free(val);
+	snd_ctl_close(c);
+	return rc;
+}
+
+static int softvol_set(const char *name, int pct)
+{
+	const char *ctl = otv_device_str("audio", "control", "hw:0");
+	snd_ctl_t *c = NULL;
+	if (snd_ctl_open(&c, ctl, 0) < 0)
+		return -1;
+
+	snd_ctl_elem_info_t *inf = NULL;
+	snd_ctl_elem_value_t *val = NULL;
+	int rc = -1;
+	if (snd_ctl_elem_info_malloc(&inf) < 0 ||
+	    snd_ctl_elem_value_malloc(&val) < 0)
+		goto out;
+	snd_ctl_elem_info_set_interface(inf, SND_CTL_ELEM_IFACE_MIXER);
+	snd_ctl_elem_info_set_name(inf, name);
+	if (snd_ctl_elem_info(c, inf) < 0)
+		goto out;
+	long min = snd_ctl_elem_info_get_min(inf);
+	long max = snd_ctl_elem_info_get_max(inf);
+	long v = min + (max - min) * pct / 100;
+	unsigned n = snd_ctl_elem_info_get_count(inf);
+	if (n < 1)
+		n = 1;
+	snd_ctl_elem_value_set_interface(val, SND_CTL_ELEM_IFACE_MIXER);
+	snd_ctl_elem_value_set_name(val, name);
+	for (unsigned i = 0; i < n; i++)
+		snd_ctl_elem_value_set_integer(val, i, v);
+	rc = snd_ctl_elem_write(c, val);
+out:
+	if (inf)
+		snd_ctl_elem_info_free(inf);
+	if (val)
+		snd_ctl_elem_value_free(val);
+	snd_ctl_close(c);
+	return rc;
+}
+
+static snd_mixer_elem_t *mixer_elem(void)
+{	if (g_mx_tried)
 		return g_elem;
 	g_mx_tried = 1;
 	/* the Novatek scard cards expose the volume knob on one of their
@@ -250,6 +354,14 @@ static snd_mixer_elem_t *mixer_elem(void)
 
 int gw_audio_volume_get(void)
 {
+	/* the stock knob first (channel0_vol and friends) */
+	const char *sv = softvol_name();
+	int pct = -1;
+	if (sv && softvol_pct(sv, &pct) == 0) {
+		if (g_sw_gain != 100)
+			g_sw_gain = 100;
+		return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+	}
 	snd_mixer_elem_t *elem = mixer_elem();
 	if (elem) {
 		long min = 0, max = 100, v = 0;
@@ -260,15 +372,22 @@ int gw_audio_volume_get(void)
 			g_sw_gain = 100;
 			return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
 		}
-		return -1;
+		return g_sw_gain;
 	}
-	return -1; /* software-gain mode: the UI state is the source of truth */
+	return g_sw_gain; /* software-gain mode: last requested value */
 }
 
 void gw_audio_volume_set(int pct)
 {
 	if (pct < 0) pct = 0;
 	if (pct > 100) pct = 100;
+	const char *sv = softvol_name();
+	if (sv && softvol_set(sv, pct) == 0) {
+		g_sw_gain = 100;
+		fprintf(stderr, "otv: audio volume: %s = %d%% (softvol)\n",
+			sv, pct);
+		return;
+	}
 	snd_mixer_elem_t *elem = mixer_elem();
 	if (elem) {
 		g_sw_gain = 100;
