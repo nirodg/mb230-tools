@@ -372,9 +372,15 @@ int gw_audio_volume_get(void)
 			g_sw_gain = 100;
 			return pct < 0 ? 0 : (pct > 100 ? 100 : pct);
 		}
-		return g_sw_gain;
+		return -1;
 	}
-	return g_sw_gain; /* software-gain mode: last requested value */
+	return -1; /* no hardware knob: the UI state drives the software gain */
+}
+
+/* the attenuation actually applied in the write path (100 = none) */
+int gw_audio_volume_gain(void)
+{
+	return g_sw_gain;
 }
 
 void gw_audio_volume_set(int pct)

@@ -58,7 +58,7 @@ struct offload {
 	int stalled;
 };
 
-static struct offload ol;
+static struct offload ol = { .fd = -1 };
 static int ol_enabled = -1;   /* -1 unknown, 0 off, 1 on */
 
 static double mono_s(void)
