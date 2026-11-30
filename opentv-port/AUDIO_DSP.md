@@ -110,13 +110,76 @@ Interpretation:
 
 * `pcm_frames` advances and sound is audible → the offload path is good; look
   for `otv: music: DSP offload active` and no `offload off (…)` line.
-* `pcm_frames` stays 0 for PCM **and** MP3 → the DSP needs routing/power that
-  only NDAL sets up (`NDAL_SoundExt_*`, a mixer/DAPM switch). Next step is a
-  mixer-control diff between idle and stock playback.
+* `pcm_frames` stays 0 for PCM **and** MP3 → the DSP never starts. This is the
+  current state of affairs; see sections 5-6 for the settled explanation
+  (`START` is refused with `EPERM` on every node, so NDAL must bring the
+  decoder up first).
 * PCM flows but MP3 does not → the codec descriptor; try `--rate` matching the
   frame header, and `--format` (SND_AUDIOSTREAMFORMAT_MP3 = 1).
 
-## 5. Known gaps
+## 5. The ioctl contract, settled (`probe_compr3`, 2026-11-30)
+
+An earlier note claimed the Novatek kernel used a *private* compress ioctl
+numbering, different from our headers. That was wrong, and it cost a round
+trip. Disassembling the tinycompress inside `libNDAL3.so` gives 0x4310, 0x4312,
+0x4320, 0x4321 and 0x4330–0x4336, which look nothing like the 0x00–0x10 range
+of current upstream `compress_offload.h`. They are the **Android-era compress
+UAPI**, which this BSP still uses — and the armhf cross headers happen to
+define exactly those numbers:
+
+| op | value | definition |
+|---|---|---|
+| GET_CAPS | `0xC0C44310` | `_IOWR('C',0x10,struct snd_compr_caps)` |
+| SET_PARAMS | `0x40844312` | `_IOW('C',0x12,struct snd_compr_params)` |
+| GET_PARAMS | `0x80784313` | `_IOR('C',0x13,struct snd_codec)` (snd_codec = 120 B) |
+| TSTAMP | `0x80144320` | `_IOR('C',0x20,struct snd_compr_tstamp)` |
+| AVAIL | `0x801c4321` | `_IOR('C',0x21,struct snd_compr_avail)` |
+| START / STOP | `0x4332` / `0x4333` | `_IO('C',0x32)` / `_IO('C',0x33)` |
+
+Verified on device with `probe_compr3 --sweep`: every value above is handled,
+while the modern ones (`0xC0444303`, `0x80044309`, `0x430F`) return `ENOTTY`,
+as do bogus `_IO*('C',0x7x)` probes. So the driver is a normal, sane
+implementation of the old API and **our headers were correct all along**.
+`struct snd_compr_params` is `{ buffer; codec; no_wake_mode }` = 132 bytes,
+which is exactly what the vendor's 132-byte SET_PARAMS expects.
+
+## 6. Where it actually stops
+
+`probe_compr3 --nodes`:
+
+```
+comprC2D1   SET_PARAMS=0(ok) START=-1(Operation not permitted)
+comprC2D3   SET_PARAMS=0(ok) START=-1(Operation not permitted)
+comprC2D5   SET_PARAMS=0(ok) START=-1(Operation not permitted)
+comprC2D7   SET_PARAMS=0(ok) START=-1(Operation not permitted)
+comprC2D10  SET_PARAMS=0(ok) START=-1(Operation not permitted)
+```
+
+(D2/D4/D6/D8/D9 refuse `open()` with `EINVAL`; they are the capture-direction
+nodes.)
+
+`SET_PARAMS` moves the stream out of OPEN — `AVAIL` stops returning `EBADFD`
+and reports the 128 KiB ring — so the state machine does reach SETUP. `START`
+is then refused with `-EPERM`, which in `snd_compr_start()` means either
+"state != SETUP" or the platform `trigger()` returned it. Since STOP triggers
+happily on a never-started stream and the refusal is identical on all five
+playback nodes, the DSP decoder is simply not in a state that accepts a start.
+The ASoC compress DAIs are registered at boot (`dmesg`: `Compress Main0 Codec
+<-> Compress-main0-cpu-dai mapping ok`), but the decoder firmware and its
+route are brought up by NDAL, not by the kernel.
+
+So DSP offload is **gated on NDAL audio init** — the same blocker as the
+seamless-replacement work (Phase 3). `offload` therefore defaults to `off`, and
+the shipping audio path is native ALSA PCM through `channel0` (softvol →
+dmixer → hw:0,1), which decodes in-process and needs no second process.
+
+Useful by-product: `libNDAL3.so` has exactly one non-libc undefined symbol,
+`gs32Ndp_PQ_fd`, so an `LD_PRELOAD` shim defining that one global makes the
+vendor library `dlopen()`-able. That is the cheapest way into `Hal_Audio_*`
+(including the exported `Hal_Audio_SetControl` / `Hal_Audio_Mixer_Ctrl_Init`)
+when Phase 3 starts.
+
+## 7. Known gaps
 
 * AAC/HE-AAC offload needs ADTS framing (FFmpeg's `aac_adtstoasc` bitstream
   filter) before it can be handed to the device; not wired yet.
