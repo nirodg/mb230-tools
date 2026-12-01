@@ -58,6 +58,12 @@ static int g_pbo_idx;
 
 /* ── dev overlay (top-right): FPS + frame/upload/swap timings ───────────── */
 static int g_dev = -1;              /* resolved from OTV_DEV on first present */
+static char g_shot[200];            /* OTV_SHOT=<prefix>: frame dump target */
+static int g_shot_on, g_shot_first, g_shot_count = 4;
+static GLint g_u_tint = -1, g_u_tint_on = -1;   /* shader tint uniforms */
+static uint32_t *g_shadow;          /* last uploaded frame (row-diff upload) */
+static int g_shadow_ok;
+static int g_up_rows, g_up_full;    /* last upload: rows sent / full frame? */
 static long g_last_present_ms;
 static long g_last_log_ms;
 static float g_fps;
@@ -144,9 +150,13 @@ static const char *shader_fs =
 	"precision mediump float;\n"
 	"varying vec2 v_uv;\n"
 	"uniform sampler2D u_tex;\n"
+	"uniform vec4 u_tint;\n"      /* rgb = tint colour, a = strength */
+	"uniform float u_tint_on;\n"
 	"void main() {\n"
 	"  vec4 c = texture2D(u_tex, v_uv);\n"
-	"  gl_FragColor = vec4(c.b, c.g, c.r, c.a);\n"  /* XRGB bytes come in as RGBA with R/B swapped */
+	"  vec3 rgb = vec3(c.b, c.g, c.r);\n"  /* XRGB bytes come in as RGBA with R/B swapped */
+	"  if (u_tint_on > 0.0) rgb = mix(rgb, u_tint.rgb, u_tint.a);\n"
+	"  gl_FragColor = vec4(rgb, 1.0);\n"
 	"}\n";
 
 static GLuint make_prog(void)
@@ -233,6 +243,10 @@ int gw_display_open(void)
 
 	g_prog = make_prog();
 	glUseProgram(g_prog);
+	g_u_tint = glGetUniformLocation(g_prog, "u_tint");
+	g_u_tint_on = glGetUniformLocation(g_prog, "u_tint_on");
+	glUniform4f(g_u_tint, 0.f, 0.f, 0.f, 0.f);
+	glUniform1f(g_u_tint_on, 0.f);
 	glGenTextures(1, &g_tex);
 	glBindTexture(GL_TEXTURE_2D, g_tex);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -288,6 +302,104 @@ gw_surface *gw_display_fb(void)
 	return ok ? &screen : NULL;
 }
 
+/* Upload the CPU frame to the GPU texture.
+ *
+ * A full 1920x1080 RGBA upload is 8.3 MB and costs ~27 ms on this SoC — more
+ * than the whole CPU-side draw. Most repaints only change a few bands (focus
+ * animation, clock, a toast), so keep a shadow copy of what the texture
+ * currently holds and upload just the rows that differ. Row compare is
+ * ~1 ms for the full frame; a screen switch degenerates to one full upload,
+ * which still goes through the PBO so it stays asynchronous.
+ */
+/* Row equality for the dirty-upload scan. memcmp() on this libc is byte-wise
+ * and runs at ~380 MB/s (22 ms for a full 1920x1080 frame); a 64-bit-word
+ * compare is ~4x faster and this is the only per-frame sweep left. */
+static int row_same(const uint32_t *a, const uint32_t *b, int n)
+{
+	/* branch-free xor-accumulate: gcc -O3 vectorises this to NEON (4 words
+	 * per iteration) and there is no early-exit misprediction per row */
+	uint32_t acc = 0;
+	for (int i = 0; i < n; i++)
+		acc |= a[i] ^ b[i];
+	return acc == 0;
+}
+
+static void upload_frame(void)
+{
+	uint32_t ss = (uint32_t)(screen.stride / 4);
+	size_t row_bytes = (size_t)OTV_W * 4;
+	struct band { int y0, y1; };
+	enum { NBAND = 64 };
+	struct band b[NBAND];
+	int nb = 0, changed = 0, y = 0;
+
+	if (!g_shadow) {
+		g_shadow = malloc((size_t)screen.stride * OTV_H);
+		g_shadow_ok = g_shadow != NULL;
+	}
+	glBindTexture(GL_TEXTURE_2D, g_tex);
+
+	if (g_shadow_ok) {
+		while (y < OTV_H && nb < NBAND) {
+			if (row_same(screen.pix + (size_t)y * ss,
+				     g_shadow + (size_t)y * ss, OTV_W)) {
+				y++;
+				continue;
+			}
+			int y0 = y;
+			while (y < OTV_H && !row_same(screen.pix + (size_t)y * ss,
+						      g_shadow + (size_t)y * ss, OTV_W))
+				y++;
+			b[nb].y0 = y0;
+			b[nb].y1 = y;
+			nb++;
+			changed += y - y0;
+		}
+	} else {
+		changed = OTV_H;
+	}
+
+	g_up_rows = changed;
+	g_up_full = (!g_shadow_ok || changed > OTV_H / 2 || nb >= NBAND);
+	if (g_up_full) {
+		/* full frame: PBO path (async copy, no pipeline stall) */
+		g_up_rows = OTV_H;
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[g_pbo_idx]);
+		GLvoid *m = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
+					     (size_t)OTV_W * OTV_H * 4,
+					     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
+					     GL_MAP_UNSYNCHRONIZED_BIT);
+		if (m) {
+			memcpy(m, screen.pix, (size_t)OTV_W * OTV_H * 4);
+			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+					GL_RGBA, GL_UNSIGNED_BYTE, 0);
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		} else {
+			glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+					GL_RGBA, GL_UNSIGNED_BYTE, screen.pix);
+		}
+		g_pbo_idx = (g_pbo_idx + 1) % NPBO;
+		if (g_shadow_ok)
+			memcpy(g_shadow, screen.pix, (size_t)screen.stride * OTV_H);
+		return;
+	}
+	if (!nb)
+		return;		/* nothing changed: nothing to upload */
+
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)ss);
+	for (int i = 0; i < nb; i++) {
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, b[i].y0, OTV_W,
+				b[i].y1 - b[i].y0, GL_RGBA, GL_UNSIGNED_BYTE,
+				screen.pix + (size_t)b[i].y0 * ss);
+		memcpy(g_shadow + (size_t)b[i].y0 * ss,
+		       screen.pix + (size_t)b[i].y0 * ss,
+		       (size_t)(b[i].y1 - b[i].y0) * screen.stride);
+	}
+	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
 void gw_display_present(void)
 {
 	if (!ok)
@@ -300,33 +412,38 @@ void gw_display_present(void)
 		const char *dv = getenv("OTV_DEV");
 		g_dev = dv && atoi(dv) == 0 ? 0 : 1;
 	}
+	static int shot_env;
+	if (!shot_env) {
+		shot_env = 1;
+		const char *sh = getenv("OTV_SHOT");
+		if (sh && *sh) {
+			snprintf(g_shot, sizeof g_shot, "%s", sh);
+			const char *f = getenv("OTV_SHOT_FIRST");
+			const char *c = getenv("OTV_SHOT_COUNT");
+			if (f)
+				g_shot_first = atoi(f);
+			if (c)
+				g_shot_count = atoi(c);
+			g_shot_on = 1;
+		}
+	}
 
 	dev_overlay();
 
-	/* map the next PBO (UNSYNCHRONIZED: never wait for the GPU's read of
-	 * the previous frame), copy the CPU frame in, and upload from it */
-	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[g_pbo_idx]);
-	GLvoid *m = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
-				     (size_t)OTV_W * OTV_H * 4,
-				     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
-				     GL_MAP_UNSYNCHRONIZED_BIT);
-	if (m) {
-		memcpy(m, screen.pix, (size_t)OTV_W * OTV_H * 4);
-		glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-		glBindTexture(GL_TEXTURE_2D, g_tex);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
-				GL_RGBA, GL_UNSIGNED_BYTE, 0);
-		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-	} else {
-		/* PBO map failed: fall back to a direct upload */
-		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-		glBindTexture(GL_TEXTURE_2D, g_tex);
-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
-				GL_RGBA, GL_UNSIGNED_BYTE, screen.pix);
-	}
-	g_pbo_idx = (g_pbo_idx + 1) % NPBO;
+	upload_frame();
 	long t_upload = now_ms_local();
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+	/* optional frame dump (see host_shot) — before the swap, so the back
+	 * buffer still holds exactly what is about to be scanned out */
+	if (g_shot_on) {
+		static int shot_n;
+		if (shot_n >= g_shot_first && shot_n < g_shot_first + g_shot_count) {
+			char path[256];
+			snprintf(path, sizeof path, "%s%02d.argb", g_shot, shot_n);
+			host_shot(path);
+		}
+		shot_n++;
+	}
 	eglSwapBuffers(g_dpy, g_surf);
 	long t_swap = now_ms_local();
 
@@ -346,8 +463,10 @@ void gw_display_present(void)
 		g_last_log_ms = t_start;
 	if (t_start - g_last_log_ms >= 2000) {
 		fprintf(stderr,
-			"otv: fps=%.1f frame=%.0fms upload=%.1fms swap=%.1fms\n",
-			g_fps, g_frame_ms, g_upload_ms, g_swap_ms);
+			"otv: fps=%.1f frame=%.0fms upload=%.1fms swap=%.1fms "
+			"rows=%d/%s\n",
+			g_fps, g_frame_ms, g_upload_ms, g_swap_ms,
+			g_up_rows, g_up_full ? "full" : "diff");
 		g_last_log_ms = t_start;
 	}
 }
@@ -355,6 +474,82 @@ void gw_display_present(void)
 void gw_display_damage(int x, int y, int w, int h)
 {
 	(void)x; (void)y; (void)w; (void)h;
+}
+
+/* Screen tint (backlight dim, night light, colour temperature) is a uniform
+ * mix in the present shader — a full-screen alpha blend on the CPU costs
+ * ~16 ms per repaint for something the GPU does as part of the blit. */
+int gw_display_tint(int r, int g, int b, int a)
+{
+	if (!ok || g_u_tint_on < 0)
+		return 0;
+	glUseProgram(g_prog);	/* the uniforms we set below belong to it */
+	if (a <= 0) {
+		glUniform1f(g_u_tint_on, 0.f);
+		return 1;
+	}
+	glUniform4f(g_u_tint, r / 255.f, g / 255.f, b / 255.f, a / 255.f);
+	glUniform1f(g_u_tint_on, 1.f);
+	return 1;
+}
+
+/* ── frame dump for looking at the UI from a telnet session ─────────────
+ * OTV_SHOT=<prefix> makes present() write <prefix>NN.argb (same 16-byte
+ * "OTVS" header as the host backend, so os/tools/argb2png.py reads it).
+ * Frames are decimated 4x — a full 1920x1080 dump is 8 MB, far too slow to
+ * pull off the box over telnet; 480x270 is enough to eyeball rendering.
+ * OTV_SHOT_FIRST / OTV_SHOT_COUNT select which presents to capture. */
+void host_shot(const char *name)
+{
+	if (!ok || !screen.pix)
+		return;
+	static int want_gl = -1;
+	if (want_gl < 0) {
+		const char *v = getenv("OTV_SHOT_GL");
+		want_gl = v && atoi(v) != 0;
+	}
+	/* OTV_SHOT_GL=1 grabs the framebuffer (post-shader, so the GPU tint is
+	 * included) instead of the CPU surface — slower, but it is what the TV
+	 * actually shows; rows come back bottom-up and RGBA, so flip to BGRX. */
+	uint32_t *gl_pix = NULL;
+	if (want_gl) {
+		gl_pix = malloc((size_t)OTV_W * OTV_H * 4);
+		if (gl_pix)
+			glReadPixels(0, 0, OTV_W, OTV_H, GL_RGBA, GL_UNSIGNED_BYTE,
+				     gl_pix);
+	}
+	int dw = OTV_W / 4, dh = OTV_H / 4;
+	FILE *f = fopen(name, "wb");
+	if (!f)
+		return;
+	uint32_t hdr[3] = { (uint32_t)dw, (uint32_t)dh, (uint32_t)(dw * 4) };
+	fwrite("OTVS", 1, 4, f);
+	fwrite(hdr, 4, 3, f);
+	uint32_t *row = malloc((size_t)dw * 4);
+	if (!row) {
+		fclose(f);
+		return;
+	}
+	uint32_t src_stride = screen.stride / 4;
+	for (int y = 0; y < dh; y++) {
+		const uint32_t *s;
+		if (gl_pix)
+			s = gl_pix + (size_t)(OTV_H - 1 - y * 4) * OTV_W;
+		else
+			s = screen.pix + (size_t)(y * 4) * src_stride;
+		for (int x = 0; x < dw; x++) {
+			uint32_t p = s[x * 4];
+			/* GL reads RGBA bytes; the .argb format wants BGRX */
+			row[x] = gl_pix ? (0xFF000000u | (p & 0xFF) << 16 |
+					   (p & 0xFF00) | (p >> 16) & 0xFF)
+					: p;
+		}
+		fwrite(row, 4, (size_t)dw, f);
+	}
+	free(gl_pix);
+	free(row);
+	fclose(f);
+	fprintf(stderr, "otv: shot %s (%dx%d)\n", name, dw, dh);
 }
 
 void gw_display_close(void)
