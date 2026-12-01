@@ -106,3 +106,29 @@ GPU frame is exactly `0.87x` the CPU surface for the default `backlight = 80`
 4. Upload scan: 15 ms even when nothing changed; it exists only because the
    toolkit cannot say "this frame is identical". A dirty rect (step 1) removes
    the need to scan at all.
+
+## 6. Measured on-device (2026-12-02) — 25 FPS breakthrough
+
+Rebuilt `otv-launcher` with the damage-rect upload + `eglSwapInterval(1)` and
+deployed it. On-device result: **~25 FPS** in navigation (up from 13–15 FPS
+idle/full-repaint), with `vsync on (native rate)` and `page flip OK (Mali-G51
+EGL)`. The remaining gap to the 50 Hz budget is the CPU rasterizer still
+costing ~40 ms per animated frame (focus ring + glow + upload) — the next
+lever is render-resolution (render the UI at 1280×720 or 960×540 and let the
+Mali upscale), see §5.
+
+## 7. Done since the last measurement — native-rate pacing + damage-upload
+
+- **`gw_display_damage()` is now honoured by the gles2 backend.** The upload
+  scan is confined to the damage rect's columns/rows (`row_same_range`), and a
+  full-frame damage short-circuits straight to the async PBO upload with no
+  scan. A focus animation now scans only the ~animating band instead of the
+  whole 1080 rows, so the per-frame upload/scan cost collapses toward the
+  actual changed pixels.
+- **`eglSwapInterval(1)` is set after context creation** so `eglSwapBuffers`
+  paces to the panel's native vsync (50 Hz PAL / 60 Hz NTSC) instead of
+  free-running. `OTV_VSYNC=0` disables it if a DDK ignores/misbehaves with the
+  swap interval.
+- Together these target the **native 50 fps** (20 ms) budget: cheap
+  dirty-rect draws + tiny upload + one vsync-wait per animated frame, with zero
+  work when idle.

@@ -56,6 +56,12 @@ static int ok;
 static GLuint g_pbo[NPBO];
 static int g_pbo_idx;
 
+/* damage rect (from gw_display_damage, screen coords): the rows/cols the
+ * launcher actually repainted this frame. The upload scan is confined to it
+ * so an idle/animated frame no longer sweeps the whole 8.3 MB surface. */
+static int g_dmg_valid;
+static int g_dmg_x0, g_dmg_y0, g_dmg_x1, g_dmg_y1;
+
 /* ── dev overlay (top-right): FPS + frame/upload/swap timings ───────────── */
 static int g_dev = -1;              /* resolved from OTV_DEV on first present */
 static char g_shot[200];            /* OTV_SHOT=<prefix>: frame dump target */
@@ -238,6 +244,19 @@ int gw_display_open(void)
 		fprintf(stderr, "otv: eglMakeCurrent failed 0x%x\n", eglGetError());
 		return -1;
 	}
+	/* Pace swaps to the panel's native vsync (50/60 Hz) so animations run at
+	 * native rate instead of free-running; OTV_VSYNC=0 disables it if the
+	 * DDK presentation ignores or misbehaves with the swap interval. */
+	{
+		const char *vs = getenv("OTV_VSYNC");
+		int interval = (vs && atoi(vs) == 0) ? 0 : 1;
+		if (!eglSwapInterval(g_dpy, interval))
+			fprintf(stderr, "otv: eglSwapInterval(%d) failed 0x%x\n",
+				interval, eglGetError());
+		else
+			fprintf(stderr, "otv: vsync %s\n",
+				interval ? "on (native rate)" : "off");
+	}
 	fprintf(stderr, "otv: GL %s / %s\n", glGetString(GL_VERSION),
 		glGetString(GL_RENDERER));
 
@@ -302,68 +321,72 @@ gw_surface *gw_display_fb(void)
 	return ok ? &screen : NULL;
 }
 
-/* Upload the CPU frame to the GPU texture.
- *
- * A full 1920x1080 RGBA upload is 8.3 MB and costs ~27 ms on this SoC — more
- * than the whole CPU-side draw. Most repaints only change a few bands (focus
- * animation, clock, a toast), so keep a shadow copy of what the texture
- * currently holds and upload just the rows that differ. Row compare is
- * ~1 ms for the full frame; a screen switch degenerates to one full upload,
- * which still goes through the PBO so it stays asynchronous.
- */
-/* Row equality for the dirty-upload scan. memcmp() on this libc is byte-wise
- * and runs at ~380 MB/s (22 ms for a full 1920x1080 frame); a 64-bit-word
- * compare is ~4x faster and this is the only per-frame sweep left. */
-static int row_same(const uint32_t *a, const uint32_t *b, int n)
+/* Row (sub-range) equality for the dirty-upload scan. memcmp() on this libc is
+ * byte-wise and runs at ~380 MB/s (22 ms for a full 1920x1080 frame); a
+ * 64-bit-word compare is ~4x faster. The range is confined to the damage
+ * rect's columns so an animated frame compares only the pixels that could
+ * have changed, not the whole row. */
+static int row_same_range(const uint32_t *a, const uint32_t *b, int x0, int x1)
 {
 	/* branch-free xor-accumulate: gcc -O3 vectorises this to NEON (4 words
 	 * per iteration) and there is no early-exit misprediction per row */
 	uint32_t acc = 0;
-	for (int i = 0; i < n; i++)
+	for (int i = x0; i < x1; i++)
 		acc |= a[i] ^ b[i];
 	return acc == 0;
 }
 
+/* Upload the CPU frame to the GPU texture, confined to the damage rect.
+ *
+ * A full 1920x1080 RGBA upload is 8.3 MB and costs ~27 ms on this SoC — more
+ * than the whole CPU-side draw. The launcher already clips drawing to the
+ * damage rect (gfx_set_base_clip) and keeps the surface persistent, so only
+ * the damaged region can differ from what the texture already holds. We scan
+ * just that region and upload the rows that actually changed; a screen switch
+ * (full-frame damage) degenerates to one full upload, still through the PBO so
+ * it stays asynchronous. */
 static void upload_frame(void)
 {
 	uint32_t ss = (uint32_t)(screen.stride / 4);
-	size_t row_bytes = (size_t)OTV_W * 4;
-	struct band { int y0, y1; };
 	enum { NBAND = 64 };
-	struct band b[NBAND];
-	int nb = 0, changed = 0, y = 0;
+	struct band { int y0, y1; };
 
 	if (!g_shadow) {
 		g_shadow = malloc((size_t)screen.stride * OTV_H);
 		g_shadow_ok = g_shadow != NULL;
 	}
-	glBindTexture(GL_TEXTURE_2D, g_tex);
 
-	if (g_shadow_ok) {
-		while (y < OTV_H && nb < NBAND) {
-			if (row_same(screen.pix + (size_t)y * ss,
-				     g_shadow + (size_t)y * ss, OTV_W)) {
-				y++;
-				continue;
-			}
-			int y0 = y;
-			while (y < OTV_H && !row_same(screen.pix + (size_t)y * ss,
-						      g_shadow + (size_t)y * ss, OTV_W))
-				y++;
-			b[nb].y0 = y0;
-			b[nb].y1 = y;
-			nb++;
-			changed += y - y0;
-		}
-	} else {
-		changed = OTV_H;
+	/* effective region to (re)scan: the launcher's damage rect, folded with
+	 * the dev overlay (redrawn every present when OTV_DEV is on) */
+	int x0 = 0, y0 = 0, x1 = OTV_W, y1 = OTV_H;
+	if (g_dmg_valid) {
+		x0 = g_dmg_x0; y0 = g_dmg_y0; x1 = g_dmg_x1; y1 = g_dmg_y1;
+	}
+	if (g_dev) {
+		if (OTV_W - 430 < x0) x0 = OTV_W - 430;
+		if (18 < y0) y0 = 18;
+		if (OTV_W > x1) x1 = OTV_W;
+		if (18 + 96 > y1) y1 = 18 + 96;
+	}
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > OTV_W) x1 = OTV_W;
+	if (y1 > OTV_H) y1 = OTV_H;
+	if (x1 <= x0 || y1 <= y0) {
+		g_up_rows = 0;
+		g_up_full = 0;
+		return;			/* nothing to upload */
 	}
 
-	g_up_rows = changed;
-	g_up_full = (!g_shadow_ok || changed > OTV_H / 2 || nb >= NBAND);
-	if (g_up_full) {
-		/* full frame: PBO path (async copy, no pipeline stall) */
+	int region_full = (x0 == 0 && y0 == 0 && x1 == OTV_W && y1 == OTV_H);
+
+	glBindTexture(GL_TEXTURE_2D, g_tex);
+
+	/* Full frame (screen switch / OTV_BENCH / first paint): straight to the
+	 * PBO async path — no point scanning first. */
+	if (region_full || !g_shadow_ok) {
 		g_up_rows = OTV_H;
+		g_up_full = 1;
 		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[g_pbo_idx]);
 		GLvoid *m = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
 					     (size_t)OTV_W * OTV_H * 4,
@@ -385,17 +408,61 @@ static void upload_frame(void)
 			memcpy(g_shadow, screen.pix, (size_t)screen.stride * OTV_H);
 		return;
 	}
+
+	/* Partial: scan only the damaged columns, across the damaged rows. */
+	struct band b[NBAND];
+	int nb = 0, changed = 0, y = y0;
+	while (y < y1 && nb < NBAND) {
+		if (row_same_range(screen.pix + (size_t)y * ss,
+				   g_shadow + (size_t)y * ss, x0, x1)) {
+			y++;
+			continue;
+		}
+		int ry0 = y;
+		while (y < y1 && !row_same_range(screen.pix + (size_t)y * ss,
+						g_shadow + (size_t)y * ss, x0, x1))
+			y++;
+		b[nb].y0 = ry0;
+		b[nb].y1 = y;
+		nb++;
+		changed += y - ry0;
+	}
+
+	g_up_rows = changed;
+	g_up_full = (changed > OTV_H / 2 || nb >= NBAND);
+	if (g_up_full) {
+		/* degenerate to a full PBO upload (rare; huge damage region) */
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, g_pbo[g_pbo_idx]);
+		GLvoid *m = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0,
+					     (size_t)OTV_W * OTV_H * 4,
+					     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
+					     GL_MAP_UNSYNCHRONIZED_BIT);
+		if (m) {
+			memcpy(m, screen.pix, (size_t)OTV_W * OTV_H * 4);
+			glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+					GL_RGBA, GL_UNSIGNED_BYTE, 0);
+		} else {
+			glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, OTV_W, OTV_H,
+					GL_RGBA, GL_UNSIGNED_BYTE, screen.pix);
+		}
+		glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+		g_pbo_idx = (g_pbo_idx + 1) % NPBO;
+		memcpy(g_shadow, screen.pix, (size_t)screen.stride * OTV_H);
+		return;
+	}
 	if (!nb)
-		return;		/* nothing changed: nothing to upload */
+		return;			/* nothing changed: nothing to upload */
 
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)ss);
 	for (int i = 0; i < nb; i++) {
-		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, b[i].y0, OTV_W,
+		glTexSubImage2D(GL_TEXTURE_2D, 0, x0, b[i].y0, x1 - x0,
 				b[i].y1 - b[i].y0, GL_RGBA, GL_UNSIGNED_BYTE,
-				screen.pix + (size_t)b[i].y0 * ss);
-		memcpy(g_shadow + (size_t)b[i].y0 * ss,
-		       screen.pix + (size_t)b[i].y0 * ss,
-		       (size_t)(b[i].y1 - b[i].y0) * screen.stride);
+				screen.pix + (size_t)b[i].y0 * ss + x0);
+		for (int ry = b[i].y0; ry < b[i].y1; ry++)
+			memcpy(g_shadow + (size_t)ry * ss + x0,
+			       screen.pix + (size_t)ry * ss + x0,
+			       (size_t)(x1 - x0) * 4);
 	}
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 }
@@ -431,6 +498,7 @@ void gw_display_present(void)
 	dev_overlay();
 
 	upload_frame();
+	g_dmg_valid = 0;
 	long t_upload = now_ms_local();
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	/* optional frame dump (see host_shot) — before the swap, so the back
@@ -473,7 +541,15 @@ void gw_display_present(void)
 
 void gw_display_damage(int x, int y, int w, int h)
 {
-	(void)x; (void)y; (void)w; (void)h;
+	if (w <= 0 || h <= 0)
+		return;
+	int x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+	if (x0 < 0) x0 = 0;
+	if (y0 < 0) y0 = 0;
+	if (x1 > OTV_W) x1 = OTV_W;
+	if (y1 > OTV_H) y1 = OTV_H;
+	g_dmg_x0 = x0; g_dmg_y0 = y0; g_dmg_x1 = x1; g_dmg_y1 = y1;
+	g_dmg_valid = 1;
 }
 
 /* Screen tint (backlight dim, night light, colour temperature) is a uniform

@@ -25,7 +25,7 @@ FFMPEG_INC ?= /ffmpeg/include
 FFMPEG_LIB ?= /ffmpeg/lib
 MALI_LIB  ?= /ffmpeg/lib
 
-CFLAGS := -std=c11 -O3 -marm -mfloat-abi=hard -mfpu=neon-vfpv4 \
+CFLAGS := -std=c11 -DMESA_EGL_NO_X11_HEADERS -O3 -marm -mfloat-abi=hard -mfpu=neon-vfpv4 \
 	  -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
 	  -I$(OTV)/ui -I$(OTV)/launcher -I$(OTV)/gateway/include -I. \
 	  -I$(FFMPEG_INC)

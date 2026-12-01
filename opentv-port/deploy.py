@@ -75,7 +75,7 @@ class Shell:
 
 def upload(sh, ip, local, remote):
     data = open(local, "rb").read()
-    sh.run(f"rm -f {remote}.part; (busybox nc -l -p {PORT} > {remote}.part "
+    sh.run(f"rm -f {remote}.part; (busybox nc -l -p {PORT} < /dev/null > {remote}.part "
            f"2>/dev/null) & echo LISTENING", quiet=0.5)
     for _ in range(20):
         try:
@@ -86,6 +86,7 @@ def upload(sh, ip, local, remote):
     else:
         raise SystemExit(f"TV never opened :{PORT} for {remote}")
     with c:
+        c.settimeout(60)   # 444 KB over the reverse link needs more than the connect timeout
         c.sendall(data)
     time.sleep(0.4)
     got = sh.run(f"mv {remote}.part {remote} && chmod 755 {remote} && "
