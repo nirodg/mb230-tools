@@ -18,10 +18,20 @@ if [ -x "$ROOT/usb-watch.sh" ]; then
     WATCHER=$!
 fi
 
+# Freeze watchdog: the launcher touches OTV_HEARTBEAT from its main loop; if
+# it stalls, watchdog.sh force-restarts it (or reboots after repeated stalls).
+WATCHDOG=""
+if [ -x "$ROOT/watchdog.sh" ]; then
+    "$ROOT/watchdog.sh" &
+    WATCHDOG=$!
+fi
+
 export OTV_DEVICE_CONF="$ROOT/device.conf"
 export OTV_FONTS="$ROOT/assets/fonts"
 export OTV_ICONS="$ROOT/assets/icons"
+export OTV_HEARTBEAT=/tmp/otv_heartbeat
 "$ROOT/otv-launcher" "$@"
 rc=$?
 [ -n "$WATCHER" ] && kill "$WATCHER" 2>/dev/null
+[ -n "$WATCHDOG" ] && kill "$WATCHDOG" 2>/dev/null
 exit $rc
