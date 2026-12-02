@@ -42,7 +42,7 @@ endif
 UI_SRC := $(wildcard $(OTV)/ui/*.c)
 LAUNCHER_SRC := $(wildcard $(OTV)/launcher/*.c)
 GW_SRC := $(OTV)/gateway/time.c $(OTV)/gateway/device.c \
-	  display_$(DISPLAY).c input_uart.c audio_alsa.c audio_compr.c
+	  display_$(DISPLAY).c input_uart.c audio_alsa.c audio_compr.c wdt.c
 
 all: otv-launcher
 
